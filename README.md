@@ -30,6 +30,8 @@ EXEMPTION_DB=./data/exemptions.sqlite3 .venv/bin/uvicorn app.main:app --reload
 | 同分按签发先后逐张优先保留 | 搜索按 `issued_seq` 升序比较保留向量（字典序） |
 | 保住的单沿用原号 | 只更新 `exemption.group_id`，不改 `id` |
 | 查验时列出签发时与当前依据 | `issued_basis_json` 快照 + `current_basis` 现算，`GET /exemptions/{id}` |
+| 查单只读当前引用组合、不反复读历史停用组合 | `service._fetch_view_bundle` 以"所查单据当前 `group_id`"为范围批量取组合/成员；按学生查单固定 6 条 SELECT、按单号 5 条 |
+| 查单期间撤销提交，整单仍取自同一已提交状态 | 查单跑在 `Database.read_tx`（`BEGIN DEFERRED` 只读快照事务）里，状态/依据/流水同一快照；下次查单看到新状态 |
 | 其余单作废、原单照查、重办发新号 | `status='voided'` 保留记录；`meta.exemption_counter` 只增不减；新单 `reissued_from` 指向原单 |
 | 后续签发按改配后的占用判断 | 签发只认 `occupancy` 表 |
 | 撤销与改配一并生效，失败则照旧 | 单个 `BEGIN IMMEDIATE` 事务；`Database.write_tx` 异常整体回滚 |

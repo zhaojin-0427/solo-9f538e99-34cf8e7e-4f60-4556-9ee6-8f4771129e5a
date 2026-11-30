@@ -176,20 +176,21 @@ def post_exemption(body: IssueIn,
 @app.get("/exemptions/{exemption_id}", tags=["查验"],
          summary="查验免修单（并列展示签发时与当前依据）")
 def get_exemption(exemption_id: str,
+                  db: Database = Depends(get_db),
                   conn: sqlite3.Connection = Depends(get_conn)):
-    return service.exemption_view(conn, exemption_id)
+    # 整个查单跑在一个只读快照事务里：查单期间即使有撤销提交，
+    # 本次返回的状态、依据与流水也取自同一个已提交状态。
+    with db.read_tx(conn):
+        return service.exemption_view(conn, exemption_id)
 
 
 @app.get("/students/{student_id}/exemptions", tags=["查验"],
          summary="列出该生全部免修单（含已作废）")
 def get_student_exemptions(student_id: str,
+                           db: Database = Depends(get_db),
                            conn: sqlite3.Connection = Depends(get_conn)):
-    service.load_snapshot(conn, student_id)  # 不存在则 404
-    rows = conn.execute(
-        "SELECT id FROM exemption WHERE student_id = ? ORDER BY issued_seq, id",
-        (student_id,),
-    ).fetchall()
-    return [service.exemption_view(conn, r["id"]) for r in rows]
+    with db.read_tx(conn):
+        return service.student_exemption_views(conn, student_id)
 
 
 @app.get("/students/{student_id}/state", tags=["查验"],

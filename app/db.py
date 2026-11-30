@@ -180,6 +180,25 @@ class Database:
                 conn.close()
 
     @contextmanager
+    def read_tx(self, conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        """只读快照事务：BEGIN DEFERRED -> 读取 -> COMMIT（只读提交即释放快照）。
+
+        一次查单内的多条 SELECT 跑在同一个事务里，SQLite 保证它们读到同一个
+        已提交状态：查单期间即使有撤销/改配提交，本次返回的单据状态、依据和
+        流水仍彼此一致；下一次查单自然看到提交后的新状态。
+        """
+        conn.execute("BEGIN DEFERRED")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+
+    @contextmanager
     def write_tx(self, conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         """显式写事务：BEGIN IMMEDIATE -> 业务 -> COMMIT；异常即 ROLLBACK。
 

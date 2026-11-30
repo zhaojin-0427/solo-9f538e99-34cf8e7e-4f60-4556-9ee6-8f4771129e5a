@@ -367,42 +367,175 @@ def _available_groups(conn: sqlite3.Connection, snap: Snapshot,
 
 
 # ---------------------------------------------------------------------------
-# 视图
+# 视图（查单只读路径）
+#
+# 查单只需要"所查免修单当前引用的组合及其成员"，历次改设留下、已停用且不再
+# 被引用的组合不再读入。两个入口（按单号 / 按学生）共用同一个批量装载器：
+# 按学生固定 6 条 SELECT（无单学生 1 条）、按单号 5 条，全部跑在同一个只读
+# 快照事务里。
 # ---------------------------------------------------------------------------
-def basis_view(snap: Snapshot, group_id: str,
-               *, include_status: bool = False,
-               fallback: dict | None = None) -> dict | None:
-    g = snap.groups.get(group_id)
+@dataclass
+class ViewBundle:
+    """一次查单所需、且仅所需的全部行，均取自同一个已提交快照。"""
+
+    student: sqlite3.Row | None
+    exemption_rows: list[sqlite3.Row]
+    targets: dict[str, sqlite3.Row]
+    groups: dict[str, Group]
+    legacy: dict[str, dict[str, Any]]
+    events_by_exemption: dict[str, list[sqlite3.Row]]
+
+
+def _fetch_view_bundle(conn: sqlite3.Connection, *,
+                       student_id: str | None = None,
+                       exemption_id: str | None = None) -> ViewBundle:
+    """按学生或按单号批量装载查单数据。
+
+    所有组合/成员查询都通过 `exemption_scope` CTE 限定在"所查免修单当前
+    引用的 group_id"范围内，避免把历次改设留下的停用组合反复读入。
+    """
+    if student_id is not None:
+        scope_clause = "SELECT id AS scope_id FROM exemption WHERE student_id = ?"
+        scope_param: Any = student_id
+        # 第一条 SELECT 同时承担"学生是否存在"的校验，无单学生只发这一条。
+        student = conn.execute(
+            "SELECT * FROM student WHERE id = ?", (student_id,)
+        ).fetchone()
+        if student is None:
+            raise NotFound(f"学生 {student_id} 不存在")
+        exemption_rows = conn.execute(
+            "SELECT * FROM exemption WHERE student_id = ? "
+            "ORDER BY issued_seq, id",
+            (student_id,),
+        ).fetchall()
+    else:
+        scope_clause = "SELECT id AS scope_id FROM exemption WHERE id = ?"
+        scope_param = exemption_id
+        student = None
+        exemption_rows = conn.execute(
+            "SELECT * FROM exemption WHERE id = ?", (exemption_id,)
+        ).fetchall()
+        if not exemption_rows:
+            raise NotFound(f"免修单 {exemption_id} 不存在")
+
+    if not exemption_rows:
+        return ViewBundle(student, [], {}, {}, {}, {})
+
+    target_rows = conn.execute(
+        """SELECT DISTINCT t.* FROM target_course t
+           JOIN exemption e ON e.target_id = t.id
+           WHERE e.id IN (""" + scope_clause + ")",
+        (scope_param,),
+    ).fetchall()
+    targets = {r["id"]: r for r in target_rows}
+
+    group_rows = conn.execute(
+        """WITH exemption_scope AS (""" + scope_clause + """)
+           SELECT DISTINCT g.* FROM equiv_group g
+           JOIN exemption e ON e.group_id = g.id
+           WHERE e.id IN (SELECT scope_id FROM exemption_scope)""",
+        (scope_param,),
+    ).fetchall()
+
+    # 成员只取被引用组合的成员；按旧课 code、id 排序，和签发快照的顺序一致。
+    # 旧课的展示字段在这一条查询里一并取回，无需再为 legacy_course 单独发一条。
+    member_rows = conn.execute(
+        """WITH exemption_scope AS (""" + scope_clause + """)
+           SELECT DISTINCT m.group_id, m.legacy_id, lc.code AS lc_code,
+                  lc.id AS lc_id, lc.title AS lc_title, lc.credits AS lc_credits,
+                  lc.grade AS lc_grade, lc.status AS lc_status
+           FROM equiv_group_member m
+           JOIN equiv_group g ON g.id = m.group_id
+           JOIN exemption e ON e.group_id = g.id
+           JOIN legacy_course lc ON lc.id = m.legacy_id
+           WHERE e.id IN (SELECT scope_id FROM exemption_scope)
+           ORDER BY m.group_id, lc.code, lc.id""",
+        (scope_param,),
+    ).fetchall()
+    members_by_group: dict[str, list[str]] = {}
+    # legacy_id -> 当前依据成员所需字段（同一旧课可能被多个组合引用，只留一份）
+    legacy: dict[str, dict[str, Any]] = {}
+    for m in member_rows:
+        members_by_group.setdefault(m["group_id"], []).append(m["legacy_id"])
+        legacy.setdefault(m["legacy_id"], {
+            "id": m["lc_id"],
+            "code": m["lc_code"],
+            "title": m["lc_title"],
+            "credits": m["lc_credits"],
+            "grade": m["lc_grade"],
+            "status": m["lc_status"],
+        })
+
+    groups: dict[str, Group] = {}
+    for r in group_rows:
+        groups[r["id"]] = Group(
+            id=r["id"],
+            target_id=r["target_id"],
+            label=r["label"],
+            active=bool(r["active"]),
+            created_at=r["created_at"],
+            priority=r["priority"],
+            members=members_by_group.get(r["id"], []),
+        )
+
+    event_rows = conn.execute(
+        """WITH exemption_scope AS (""" + scope_clause + """)
+           SELECT * FROM event
+           WHERE exemption_id IN (SELECT scope_id FROM exemption_scope)
+           ORDER BY id""",
+        (scope_param,),
+    ).fetchall()
+    events_by_exemption: dict[str, list[sqlite3.Row]] = {}
+    for e in event_rows:
+        events_by_exemption.setdefault(e["exemption_id"], []).append(e)
+
+    return ViewBundle(student, exemption_rows, targets, groups,
+                      legacy, events_by_exemption)
+
+
+def _member_item(legacy: dict[str, dict[str, Any]],
+                 legacy_id: str) -> dict[str, Any]:
+    row = legacy.get(legacy_id)
+    if row is None:
+        # 保留兜底：正常外键不会走到这里；缺行时仍按原字段形状返回。
+        return {"legacy_id": legacy_id, "code": None, "title": None,
+                "credits": None, "grade": None, "status": "missing"}
+    return {
+        "legacy_id": row["id"],
+        "code": row["code"],
+        "title": row["title"],
+        "credits": row["credits"],
+        "grade": row["grade"],
+        "status": row["status"],
+    }
+
+
+def _current_basis(bundle: ViewBundle, row: sqlite3.Row,
+                   issued: dict) -> dict | None:
+    g = bundle.groups.get(row["group_id"])
     if g is None:
-        return fallback
-    target = snap.targets.get(g.target_id)
+        # 组合行查不到（异常数据）时退回签发快照，字段形状保持不变。
+        return issued
+    target = bundle.targets.get(g.target_id)
     return {
         "group_id": g.id,
         "label": g.label,
         "target": ({"id": target["id"], "code": target["code"],
                     "title": target["title"]} if target is not None else None),
-        "members": members_basis(snap, g.members, include_status=include_status),
+        "members": [_member_item(bundle.legacy, lid) for lid in g.members],
     }
 
 
-def exemption_view(conn: sqlite3.Connection, exemption_id: str) -> dict:
-    row = conn.execute("SELECT * FROM exemption WHERE id = ?", (exemption_id,)).fetchone()
-    if row is None:
-        raise NotFound(f"免修单 {exemption_id} 不存在")
-    snap = load_snapshot(conn, row["student_id"])
-    target = snap.targets.get(row["target_id"])
-
+def _assemble_exemption_view(bundle: ViewBundle,
+                             row: sqlite3.Row) -> dict[str, Any]:
+    target = bundle.targets.get(row["target_id"])
     issued = json.loads(row["issued_basis_json"])
-    current = basis_view(snap, row["group_id"], include_status=True, fallback=issued)
+    current = _current_basis(bundle, row, issued)
     basis_changed = issued.get("group_id") != row["group_id"]
-
     events = [
         {"at": e["at"], "kind": e["kind"], "detail": json.loads(e["detail_json"])}
-        for e in conn.execute(
-            "SELECT * FROM event WHERE exemption_id = ? ORDER BY id", (exemption_id,)
-        ).fetchall()
+        for e in bundle.events_by_exemption.get(row["id"], [])
     ]
-
     return {
         "id": row["id"],
         "status": row["status"],
@@ -421,6 +554,20 @@ def exemption_view(conn: sqlite3.Connection, exemption_id: str) -> dict:
         "updated_at": row["updated_at"],
         "events": events,
     }
+
+
+def exemption_view(conn: sqlite3.Connection, exemption_id: str) -> dict:
+    """按单号查验：状态、签发时依据、当前依据、事件流水（同一快照）。"""
+    bundle = _fetch_view_bundle(conn, exemption_id=exemption_id)
+    return _assemble_exemption_view(bundle, bundle.exemption_rows[0])
+
+
+def student_exemption_views(conn: sqlite3.Connection,
+                            student_id: str) -> list[dict[str, Any]]:
+    """按学生查验全部免修单（含作废单、重办关联与流水），同一快照。"""
+    bundle = _fetch_view_bundle(conn, student_id=student_id)
+    return [_assemble_exemption_view(bundle, row)
+            for row in bundle.exemption_rows]
 
 
 def legacy_view(row: sqlite3.Row) -> dict:
