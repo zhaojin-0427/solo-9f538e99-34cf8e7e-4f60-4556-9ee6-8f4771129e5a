@@ -1,0 +1,15 @@
+services:
+  api:
+    build: .
+    image: exemption-api:latest
+    container_name: exemption-api
+    ports:
+      - "8000:8000"
+    environment:
+      EXEMPTION_DB: /data/exemptions.sqlite3
+    volumes:
+      - exemption-data:/data
+    restart: unless-stopped
+
+volumes:
+  exemption-data:
